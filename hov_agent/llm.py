@@ -90,6 +90,14 @@ def spend(add=0.0, model=None, lost=False):
         return total
 
 
+def answered():
+    """How many calls got an answer, by the shared meter."""
+    with open(_meter_path()) as f:
+        fcntl.flock(f, fcntl.LOCK_SH)
+        raw = f.read()
+    return json.loads(raw)["calls"] if raw else 0
+
+
 def _key(name):
     """A key without stray line endings: an invalid header would print the whole key into the run's log."""
     key = "".join(os.environ.get(name, "").split())
@@ -146,7 +154,7 @@ class Model:
                 last = f"HTTP {e.code}: {' '.join(e.read().decode(errors='replace').split())[:1500]}"
                 if e.code in (400, 413, 422):
                     # A wrong key or setting can come back as a 400 too: then no call gets through, and playing on would be playing without the model.
-                    if re.search(r"api.?key", last, re.I) or spend() == 0:
+                    if re.search(r"api.?key", last, re.I) or not answered():
                         raise ModelUnavailable(f"refused before any call was answered, or for its key: {last}")
                     # This one prompt was refused (a content filter, say). It counts as an answer with no plan.
                     return Reply(f"(refused: {last[:300]})", 0, 0, 0.0, refused=True)

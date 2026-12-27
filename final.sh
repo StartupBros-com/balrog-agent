@@ -34,6 +34,8 @@ unset HOV_AUTOPILOT
 [ "$MODEL" != none ] || export HOV_AUTOPILOT=1
 cd "$RUN/BALROG"
 python -c "import balrog, hov_agent; print(balrog.__file__, hov_agent.__file__)"
+# a wrong model name or a missing key stops the run here; this builds a request and sends nothing
+[ "$MODEL" = none ] || python -c "import sys; from hov_agent.llm import make_model; make_model(sys.argv[1]).request('')" "$MODEL"
 echo "playing in $RUN"
 python eval.py agent.type=custom "client.client_name=$CLIENT" client.base_url=null "client.model_id=$MODEL" "eval.num_workers=${WORKERS:-16}" "eval.output_dir='$RUN/results'" "${EXTRA[@]}" > "$RUN/stdout.txt" 2>&1 || echo "eval.py failed, see $RUN/stdout.txt"
 if [ -n "$SMOKE" ] || [ "$MODEL" = none ]; then
