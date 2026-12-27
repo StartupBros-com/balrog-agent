@@ -42,6 +42,10 @@ class Game:
         """Why the running tool should stop and the model should look again, or None."""
         return None
 
+    def in_a_fight(self):
+        """True when this is no moment to take the game over from the stock agent."""
+        return False
+
     def fallback(self):
         """A harmless legal action for when the model gives nothing usable."""
         raise NotImplementedError

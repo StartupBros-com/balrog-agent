@@ -27,6 +27,16 @@ ALL_ACHIEVEMENTS = (
 RIPE = 310  # updates a sapling needs; it only grows while the player is within NEAR of it
 NEAR = 17
 EDGE = 27  # nearer the edge of the world than this, the text describes nothing
+DANGER = 3  # a zombie or skeleton this close is put to the model
+MAP_SIGNS = {"grass": ".", "sand": ",", "path": "_", "water": "~", "tree": "T", "stone": "S", "coal": "C", "iron": "I",
+             "diamond": "D", "lava": "L", "table": "t", "furnace": "F", "zombie": "Z", "skeleton": "K", "cow": "c", "plant": "p", "arrow": "a"}
+SIDES = {(0, -1): "north", (1, 0): "east", (0, 1): "south", (-1, 0): "west"}
+FIGHTING = (
+    "nothing fights or runs for you: you are asked when a zombie or skeleton comes within 3 steps and whenever you lose health, "
+    "and you choose whether to fight, step away, wall yourself in or carry on. A zombie hurts only from the tile beside you, about every 5 steps, "
+    "2 health (7 if you are asleep), and has 5 health; a skeleton has 3; your hit takes 1 bare-handed, 2 with a wood sword, 3 with a stone sword, 5 with an iron one. "
+    "hunt(animal=zombie) chases and hits it; for one exact move use act. Arrows do 2 damage. "
+)
 
 
 class Crafter(Game):
@@ -36,10 +46,11 @@ class Crafter(Game):
         "make": ("item: wood_pickaxe|stone_pickaxe|iron_pickaxe|wood_sword|stone_sword|iron_sword", "walk to your table (and furnace) and craft it; places a new table/furnace first if none is near and you can afford it"),
         "place": ("thing: table|furnace|stone|plant", "put it on a suitable tile beside you (stone: gets the achievement, no particular spot)"),
         "hunt": ("animal: cow|zombie|skeleton", "find the nearest one, chase it and hit it until dead (cow: eats it, +6 food)"),
-        "sleep": ("", "find or build a closed pocket with stone, then sleep until energy is full; safe from monsters"),
+        "sleep": ("", "find or build a closed pocket with stone, then sleep until energy is full; safe from monsters once closed in; if it is stopped while building, calling it again carries on"),
         "tend_plant": ("", "plant a sapling if you have no plant, wall it in with stone so nothing can trample it, or eat it once it is ripe"),
         "explore": ("target: material or animal to look for, steps", "walk into unmapped ground until the target is on the map"),
-        "act": ("actions: list of raw game actions", "do exactly these"),
+        "act": ("actions: list of raw game actions", "do exactly these, 1 to 8 of them: Move North, Move South, Move East, Move West "
+                "(toward a tile you cannot enter this only turns you), Do (hit or collect what you face), Noop, Place Stone"),
     }
 
     def __init__(self, instruction):
@@ -64,6 +75,11 @@ class Crafter(Game):
         self.home = None  # where the last shelter was
         self.failures = []
         self.cows = {}  # where cows were last seen -> step
+        self.asked_near = 99  # how close a hostile was when the model was last told of one
+        self.quarry = None  # what the running hunt is after
+        self.starved = -99
+        self.hurt = False  # health fell at the last step
+        self.walls, self.site = set(), None  # the six sides of the shelter being built, and its two tiles
 
     # memory
     def observe(self, text, short, last_action):
@@ -84,12 +100,28 @@ class Crafter(Game):
                     break
         self.map.cells.update(new)
         self._learn(last_action, inv, vital, old_front, old_front_name, was_sleeping)
+        self._watch(vital)
         self.inv, self.vital = inv, vital
         if self.steps % 300 == 110:
             self.alarm = "night starts in about 40 steps: decide where you will shelter"
         if "cow" in self.sights:
             self.cows = {c: t for c, t in self.cows.items() if dist(c, self.pos) > 3}
             self.cows[self._animals("cow")[0]] = self.steps
+
+    def _watch(self, vital):
+        """Alarms: any lost health, and going without food or water."""
+        self.hurt = vital["health"] < self.vital["health"]
+        if self.hurt:
+            self.alarm = f"you lost health ({self.vital['health']} -> {vital['health']})"
+        elif min(vital["food"], vital["drink"]) == 0 and self.steps - self.starved >= 30:
+            self.starved = self.steps
+            self.alarm = f"{'food' if vital['food'] == 0 else 'drink'} is 0: your health is falling"
+        if self._hostile()[0] > DANGER + 1:
+            self.asked_near = 99
+
+    def _hostile(self):
+        """(distance, kind) of the nearest zombie or skeleton in view, (99, None) without one."""
+        return min(((self.sights[n][0], n) for n in HOSTILE if n in self.sights), default=(99, None))
 
     def _moved(self, d, sights, front):
         target = add(self.pos, d)
@@ -113,9 +145,8 @@ class Crafter(Game):
             self.done.add("wake_up")
         if last == "Do" and front_name == "water" and vital["drink"] >= self.vital["drink"]:
             self.done.add("collect_drink")
-        if last == "Do" and front_name == "cow":
-            if vital["food"] > self.vital["food"] + 1:
-                self.done.add("eat_cow")
+        if last == "Do" and front_name == "cow" and vital["food"] > self.vital["food"]:
+            self.done.add("eat_cow")
         if last == "Do" and front_name in HOSTILE:
             self.hits += 1
             if self.front != front_name and self.hits * self._damage() >= (5 if front_name == "zombie" else 3):
@@ -183,6 +214,10 @@ class Crafter(Game):
             parts += [f"{abs(dx)} {'west' if dx < 0 else 'east'}"] if dx else []
             return " ".join(parts) or "here"
 
+        # the model is looking now: what it is shown must not stop its next plan
+        self.alarm, self.hurt = None, False
+        if self._hostile()[0] <= DANGER:
+            self.asked_near = min(self.asked_near, self._hostile()[0])
         lines = [
             f"Step {self.steps} of 2000. " + ", ".join(f"{k} {v}/9" for k, v in self.vital.items()) + ("  (asleep)" if self.sleeping else "")
             + f". Daylight {self._light():.1f} of 1. " + self._clock(),
@@ -201,7 +236,42 @@ class Crafter(Game):
             lines.append(f"Your sapling is {where(self.plant)}, grown {self.plant_age} of {RIPE}, {'walled in' if self.plant_walled else 'NOT walled in'}. It grows only while you are within {NEAR} steps.")
         if self.failures:
             lines.append("Recent tool failures: " + " | ".join(self.failures[-3:]))
-        return "\n".join(lines)
+        return "\n".join(lines + self._board(where))
+
+    def _board(self, where):
+        """The tiles around the player, what is beside them, and what food and water are doing."""
+        creatures = {}
+        for name in CREATURES:
+            for c in self._animals(name):
+                creatures.setdefault(c, []).append(name)
+        plant = {self.plant: ["plant"]} if self.plant else {}
+
+        def look(c):
+            names = creatures.get(c) or plant.get(c)
+            if names and len(self.sights.get(names[0], (0, [c]))[1]) == 1:
+                return names[0]
+            material = self.map.get(c)
+            return next(iter(material)) if len(material) == 1 else None
+
+        rows = [" ".join("@" if (dx, dy) == (0, 0) else MAP_SIGNS.get(look(add(self.pos, (dx, dy))), "?") for dx in range(-4, 5))
+                for dy in range(-3, 4)]
+        signs = ", ".join(f"{v} {k}" for k, v in MAP_SIGNS.items() if any(v in row.split() for row in rows))
+        lines = [f"Around you (north is up, @ is you, ? not known; {signs}):"] + ["  " + row for row in rows]
+        for name in CREATURES:
+            if name in self.sights:
+                spots = " or ".join(where(c) for c in self._animals(name))
+                lines.append(f"Nearest {name}: {self.sights[name][0]} away, {spots}.")
+        beside = [f"{side} {look(add(self.pos, d)) or 'unknown'}" for d, side in SIDES.items()]
+        lines.append(f"Beside you: {', '.join(beside)}. You face {SIDES[self.facing]}.")
+        if self._pocket(self.pos, self.map.walkable):
+            lines.append("You are closed in: nothing on the ground can reach you.")
+        for name, per in (("food", 28), ("drink", 22)):
+            level = self.vital[name]
+            lines.append(f"{name.title()} {level}/9, " + (f"empty in about {level * per} steps." if level else "EMPTY: health is falling."))
+        if self.cows:
+            spot = min(self.cows, key=lambda c: dist(c, self.pos))
+            lines.append(f"Cow last seen {where(spot)}, {self.steps - self.cows[spot]} steps ago.")
+        return lines
 
     def advice(self):
         return (
@@ -217,27 +287,56 @@ class Crafter(Game):
             "Call sleep when night starts, before anything else; never hunt or mine in the dark with health under 7, and a mountain (rock) is the safest place to live. "
             "Go into the night with food and water at 6 or more so you do not have to come out. "
             "Sleep when energy is 3 or less, or once early for wake_up (energy must be below 9). Sleep only with the sleep tool: asleep in the open, one zombie kills you. "
-            "Zombies live on grassland, mostly at night; skeletons in dark tunnels inside mountains. Fight with the best sword you can make; a zombie or skeleton next to you is attacked automatically. "
+            "Zombies live on grassland, mostly at night; skeletons in dark tunnels inside mountains. Fight with the best sword you can make; " + FIGHTING +
             "A walled sapling is eaten with tend_plant once grown.\n"
-            "Give long plans (several tools); the tools stop by themselves when something needs your attention."
+            "Give long plans (several tools); the tools stop by themselves when something needs your attention. "
+            "With a zombie or skeleton near, answer with a short plan."
         )
 
     # control
     def reflex(self):
         if self.sleeping:
             return "Noop"
+        return None
+
+    def _strike(self):
         for name in HOSTILE:
             d = self._beside(name)
             if d and self.vital["health"] > 0:
                 return "Do" if self.facing == d and self.front == name else MOVE[d]
         return None
 
-    def interrupt(self):
-        reason, self.alarm = self.alarm, None
-        # building a shelter and sleeping in it have their own wake-up rules
-        if self.active == "sleep" and self.vital["health"] > 2:
+    def _stop_sleep(self):
+        """Why sleep() should stop. Slow news (food, drink, energy, night) stays in self.alarm until it is over."""
+        if self._pocket(self.pos, self.map.walkable):  # closed in: the tool's own wake rules are enough
             return None
+        near, kind = self._hostile()
+        if near == 1 and self.asked_near > 1:
+            self.asked_near, reason = 1, f"a {kind} is right beside you"
+        elif self.hurt and self.vital["health"] <= 3:
+            reason = f"you lost health and have {self.vital['health']} left"
+        else:
+            return None
+        self.alarm = None
+        if self.walls:
+            closed = sum(self._solid(c) for c in self.walls)
+            reason += f" (your shelter has {closed} of 6 sides closed; call sleep to carry on with it)"
         return reason
+
+    def interrupt(self):
+        if self.active == "sleep":
+            return self._stop_sleep()
+        reason, self.alarm = self.alarm, None
+        near, kind = self._hostile()
+        if near <= DANGER and near < self.asked_near:
+            self.asked_near = near
+            if not (self.active == "hunt" and self.quarry in HOSTILE):  # not news to a model that chose to hunt it
+                reason = reason or f"a {kind} is {near} step{'s' if near > 1 else ''} away"
+        return reason
+
+    def in_a_fight(self):
+        """A zombie or skeleton is beside the player: no moment to hand the game from one player to another."""
+        return any(self._beside(name) for name in HOSTILE)
 
     def fallback(self):
         return "Noop"
@@ -416,6 +515,8 @@ class Crafter(Game):
                 yield "Do"
             return f"drink is {self.vital['drink']}"
         start = self.inv.get(what, 0)
+        if start >= 9:
+            return f"you already carry 9 {what}, the most there is"
         want = min(start + count, 9)
         for _ in range(150 if what == "sapling" else 40):
             if self.inv.get(what, 0) >= want:
@@ -486,15 +587,18 @@ class Crafter(Game):
         unlocked = ("eat_" if animal == "cow" else "defeat_") + animal
         food, had = self.vital["food"], unlocked in self.done
         ground = frozenset(("grass",)) if animal != "skeleton" else frozenset(("path",))
-        blocked = 0
+        blocked, struck = 0, False
         for _ in range(220):
             if (not had and unlocked in self.done) or (had and animal == "cow" and self.vital["food"] > food):
                 return f"killed a {animal}"
             d = self._beside(animal)
+            if struck and not d and self.front != animal:
+                return f"the {animal} beside you is gone"
             if d:
                 if not (self.facing == d and self.front == animal):
                     yield MOVE[d]
                 if self.front == animal:
+                    struck = animal in HOSTILE
                     yield "Do"
                 continue
             if animal not in self.sights:
@@ -545,11 +649,10 @@ class Crafter(Game):
             if self.inv.get("stone", 0) < 1:
                 raise ToolFailed("ran out of stone")
             if not (add(self.pos, self.facing) == cell and self.front in ("grass", "sand", "path", "water")):
-                stands = {}
-                for v in DIRS:
-                    near, back = (cell[0] - v[0], cell[1] - v[1]), (cell[0] - 2 * v[0], cell[1] - 2 * v[1])
-                    if self.map.walkable(near) and self.map.walkable(back) and self.plant not in (near, back):
-                        stands[near] = (v, back)
+                stands = self._stands(cell, self.map.walkable)
+                if not stands or self._path(lambda c: c in stands) is None:
+                    # tiles only maybe open: walking up to them settles what they are
+                    stands = self._stands(cell, lambda c: bool(self.map.get(c) & WALKABLE))
                 if not stands:
                     raise ToolFailed("no way to face the spot for a wall")
                 yield from self._go(lambda c: c in stands, "the wall spot")
@@ -562,6 +665,15 @@ class Crafter(Game):
             yield "Place Stone"
         if not self._solid(cell):
             raise ToolFailed("could not put a stone there")
+
+    def _stands(self, cell, open_):
+        """Where to stand to face this tile after stepping up from behind: {tile: (direction, tile behind)}."""
+        stands = {}
+        for v in DIRS:
+            near, back = (cell[0] - v[0], cell[1] - v[1]), (cell[0] - 2 * v[0], cell[1] - 2 * v[1])
+            if open_(near) and open_(back) and self.plant not in (near, back):
+                stands[near] = (v, back)
+        return stands
 
     def _solid(self, c):
         s = self.map.get(c)
@@ -596,6 +708,7 @@ class Crafter(Game):
         d = (w[0] - p[0], w[1] - p[1])
         e = (d[1], d[0])
         self.keep = {add(w, d), add(w, e), add(w, (-e[0], -e[1])), add(p, e), add(p, (-e[0], -e[1]))}
+        self.walls, self.site = self.keep | {door}, (p, w)
         for cell in gaps:
             yield from self._put_stone(cell)
         if not (self.pos == p and self._solid(door)):
@@ -625,8 +738,12 @@ class Crafter(Game):
                         return False
         return all(free(add(c, d)) or self._solid(add(c, d)) for c in area for d in DIRS)
 
+    def _day(self):
+        """Light enough to go out. The game is still dim for a while at both ends of the night."""
+        return self._light() > 0.4 and not 147 <= self.steps % 300 < 273
+
     def tool_sleep(self):
-        if self.vital["energy"] >= 9 and self.vital["health"] >= 8 and self._light() > 0.4:
+        if self.vital["energy"] >= 9 and self.vital["health"] >= 8 and self._day():
             raise ToolFailed("energy and health are fine; you cannot sleep yet")
         home = self.home
         if home and 2 < dist(home, self.pos) <= 25 and self._path(lambda c: c == home) is not None:
@@ -636,7 +753,9 @@ class Crafter(Game):
         for _ in range(5):
             if self._pocket(self.pos, self.map.walkable):
                 break
-            spot = next((x for x in self._shelters() if (x[2], x[3]) not in tried
+            # carry on with a half-built one before starting another
+            spots = sorted(self._shelters(), key=lambda x: (x[2], x[3]) != self.site)
+            spot = next((x for x in spots if (x[2], x[3]) not in tried
                          and self._path(lambda c: c == x[1]) is not None), None)
             if spot:
                 try:
@@ -658,7 +777,7 @@ class Crafter(Game):
             return self.steps - began > 300
 
         for _ in range(400):
-            if self.vital["energy"] >= 9 and self.vital["health"] >= 8 and not self.sleeping and (self._light() > 0.4 or attempt_over()):
+            if self.vital["energy"] >= 9 and self.vital["health"] >= 8 and not self.sleeping and (self._day() or attempt_over()):
                 return "slept until rested"
             yield "Noop" if self.sleeping or self.vital["energy"] >= 9 else "Sleep"
             if self.vital["health"] < health - 1 or min(self.vital["food"], self.vital["drink"]) <= 1:
@@ -700,8 +819,15 @@ class Crafter(Game):
             if not gaps:
                 self.plant_walled = True
                 return "sapling planted and walled in"
-            gap = gaps[0]
-            yield from self._put_stone(gap)
+            why = None
+            for gap in gaps:
+                try:
+                    yield from self._put_stone(gap)
+                    break
+                except ToolFailed as e:
+                    why = e
+            else:
+                raise why  # none of the open sides can be reached
         return "sapling partly walled"
 
     # fixed rules, to test the tools without a model
@@ -711,6 +837,8 @@ class Crafter(Game):
 
         inv, v, done = self.inv, self.vital, self.done
 
+        if self._strike():
+            return plan("act", actions=[self._strike()])
         if v["drink"] <= 4:
             return plan("collect", what="drink")
         if v["food"] <= 4:
@@ -778,11 +906,12 @@ class Crafter(Game):
 
     def start(self, tool, args):
         gen = super().start(tool, args)
+        self.active, self.quarry = tool, args.get("animal")  # interrupt() looks before the tool has run a step
         return self._reporting(gen, tool, args)
 
     def _reporting(self, gen, tool, args):
         self.active = tool
-        self.keep = set()
+        self.keep, self.walls = set(), set()
         try:
             return (yield from gen)
         except ToolFailed as e:
