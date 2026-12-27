@@ -7,7 +7,7 @@ from ..game import Game, ToolFailed
 DIRS = {"north": "south", "south": "north", "east": "west", "west": "east"}
 LIMIT = 80
 STATUS = re.compile(r">\s*-= .*?=-\s*(\d+)/(\d+)\s*$")
-HEADER = re.compile(r"^-= (.+?) =-")
+HEADER = re.compile(r"^-= (.+?) =-", re.M)
 DOOR = re.compile(r"\b[Aa]n? (?:(closed|open|opened|locked) )?([^,.!?]+?) (?:leading|leads|heading|facing) (north|south|east|west)")
 # Descriptions often leave out whether a container is shut, so every known kind is tried once.
 CONTAINERS = ("fridge refrigerator freezer chest box safe locker trunk coffer drawer cabinet basket case dresser "
@@ -88,7 +88,8 @@ class TextWorld(Game):
         previous = self.here
         first = last_action is None
         cmd = last_action or ""
-        h = HEADER.match(text)
+        # the first observation can carry the story's opening before the room
+        h = HEADER.search(text) if first else HEADER.match(text)
         if h:
             self._enter(h.group(1), text[h.end():], cmd, previous)
         # the game may name what it understood first, as in "(the box) The box is welded shut."
@@ -303,7 +304,10 @@ class TextWorld(Game):
         return None
 
     def reflex(self):
-        return None if self.inv_known or self.steps > 1 else "inventory"
+        if self.steps == 1 and not self.inv_known:
+            return "inventory"
+        # no room has been named yet: the tools need one to start from
+        return "look" if self.steps == 2 and self.here is None else None
 
     def fallback(self):
         return "look"

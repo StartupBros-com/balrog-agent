@@ -16,9 +16,9 @@ MODEL=${1:?model}; THINK=${2:-low}
 REV=b7afe79e3e4265811cfa985ed7c95c4d1a11e3f5
 BALROG=$(cd "${BALROG:?set BALROG to the folder of an installed BALROG}" && pwd)
 [ -d "$BALROG/tw_games" ] || { echo "final.sh: no tw_games in $BALROG: run balrog-post-install there first" >&2; exit 2; }
-KIND=final; EXTRA=("${@:3}")
+KIND=final; EXTRA=("${@:3}"); CHECK=()
 if [ -n "$SMOKE" ]; then
-  KIND=smoke
+  KIND=smoke; CHECK=(--smoke)
   for e in nle minihack babyai crafter babaisai textworld; do EXTRA+=("eval.num_episodes.$e=1"); done
 fi
 CLIENT=openai; case $MODEL in gemini*) CLIENT=gemini;; grok*) CLIENT=xai;; esac
@@ -30,7 +30,7 @@ git -C "$RUN/BALROG" checkout -q $REV
 ln -s "$BALROG/tw_games" "$RUN/BALROG/tw_games"
 cp "$HERE/custom.py" "$RUN/BALROG/balrog/agents/custom.py"
 export PYTHONPATH=$RUN/BALROG:$HERE HOV_TRACE_DIR=$RUN/traces HOV_SPEND_FILE=$RUN/spend.json HOV_SPEND_CAP=${CAP:-150} HOV_THINKING=$THINK HOV_PATIENCE=${HOV_PATIENCE:-14400}
-unset HOV_AUTOPILOT
+unset HOV_AUTOPILOT HOV_PLAIN  # HOV_PLAIN is for practice: here the code says what the stock agent plays
 [ "$MODEL" != none ] || export HOV_AUTOPILOT=1
 cd "$RUN/BALROG"
 python -c "import balrog, hov_agent; print(balrog.__file__, hov_agent.__file__)"
@@ -38,21 +38,6 @@ python -c "import balrog, hov_agent; print(balrog.__file__, hov_agent.__file__)"
 [ "$MODEL" = none ] || python -c "import sys; from hov_agent.llm import make_model; make_model(sys.argv[1]).request('')" "$MODEL"
 echo "playing in $RUN"
 python eval.py agent.type=custom "client.client_name=$CLIENT" client.base_url=null "client.model_id=$MODEL" "eval.num_workers=${WORKERS:-16}" "eval.output_dir='$RUN/results'" "${EXTRA[@]}" > "$RUN/stdout.txt" 2>&1 || echo "eval.py failed, see $RUN/stdout.txt"
-if [ -n "$SMOKE" ] || [ "$MODEL" = none ]; then
-  sed -n '/Summary of Results/,$p' "$RUN/stdout.txt"
-  # check_run.py in this version knows full runs of a model only
-  python - "$RUN/results" "$MODEL" "$([ -n "$SMOKE" ] && echo 58 || echo 255)" <<'PY'
-import json, pathlib, sys
-folder, model, want = sys.argv[1:]
-played = [json.loads(p.read_text()) for p in pathlib.Path(folder).rglob("*_run_*.json")]
-silent = sum(not e["output_tokens"] for e in played) if model != "none" else 0
-print(f"{len(played)} of {want} episodes finished, {silent} without an answer from the model")
-bad = len(played) != int(want) or silent
-print("NOT COMPLETE" if bad else "ALL PLAYED, not checked further")
-sys.exit(bool(bad))
-PY
-else
-  python "$HERE/check_run.py" "$RUN"/results/*
-fi
+python "$HERE/check_run.py" "$RUN"/results/* --events "$RUN/traces/events.log" "${CHECK[@]}"
 exit
 }

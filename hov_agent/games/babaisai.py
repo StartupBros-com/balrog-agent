@@ -222,7 +222,8 @@ class Baba(Game):
         )
 
     def interrupt(self):
-        return "the level started over because nothing was YOU any more" if self.was_reset else None
+        reset, self.was_reset = self.was_reset, False  # said once, or it would stop every new plan too
+        return "the level started over because nothing was YOU any more" if reset else None
 
     def fallback(self):
         return "idle"

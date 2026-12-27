@@ -59,6 +59,7 @@ class MiniHack(Game):
         self.adjacent = 0
         self.alarm = None
         self.fighting = False
+        self.warned = set()
         self.expect_prompt = False
         self.heading = (1, 0)
         self.history = []
@@ -147,6 +148,7 @@ class MiniHack(Game):
         for d in NAMES:
             self.terrain.setdefault(add(self.pos, d), " ")
         self.items = {c: v for c, v in self.items.items() if c != self.pos}
+        self.locked = {c for c in self.locked if self.terrain.get(c) == "+"}
         self._note_failure(old_pos, last_action)
 
         self.adjacent = sum(1 for d in NAMES if add(self.pos, d) in self.monsters)
@@ -193,7 +195,7 @@ class MiniHack(Game):
             if d[0] and d[1]:
                 if self.terrain.get(cell) in ("+", "o") or self.terrain.get(to) in ("+", "o"):
                     continue
-                if not (self.passable((cell[0], to[1])) or self.passable((to[0], cell[1]))):
+                if self.kind == "boxoban" and not (self.passable((cell[0], to[1])) or self.passable((to[0], cell[1]))):
                     continue
             yield d, to
 
@@ -527,6 +529,17 @@ class MiniHack(Game):
                 action = self._finish()
             else:
                 edges = [c for c in self.frontiers() if c in paths and c != self.pos]
+                door = self._locked_door(paths)
+                if door and (not edges or door[0] < min(len(paths[c]) for c in edges)):
+                    _, stand, d = door
+                    if stand != self.pos:
+                        yield self._toward(stand)
+                    else:
+                        self.expect_prompt = True
+                        yield "kick"
+                        yield NAMES[d]
+                        self.expect_prompt = False
+                    continue
                 if not edges:
                     lava = "}" in self.terrain.values()
                     return ("nothing left to explore" + (", the stairs are seen but cannot be reached" if self.stairs else " and no stairs seen")
@@ -541,6 +554,18 @@ class MiniHack(Game):
             stuck = stuck + 1 if self.pos == before else 0
             if stuck >= 4:
                 raise ToolFailed(f"cannot get past: {self.message or 'something is in the way'}")
+
+    def _locked_door(self, paths):
+        """(actions to get it open, where to stand, direction) for the cheapest locked door we can kick."""
+        if "kick" not in self.actions:
+            return None
+        found = []
+        for door in self.locked:
+            for d in ORTHOGONAL:
+                stand = (door[0] - d[0], door[1] - d[1])
+                if stand in paths and stand not in self.monsters:
+                    found.append((len(paths[stand]) + 3, stand, d))
+        return min(found, default=None)
 
     def _unknown_count(self, cell):
         return sum(add(cell, d) not in self.terrain for d in ORTHOGONAL)
@@ -647,12 +672,28 @@ class MiniHack(Game):
     def tool_kick(self, direction):
         if direction not in DIRS:
             raise ToolFailed(f"not a direction: {direction!r}")
+        target = add(self.pos, DIRS[direction])
+        far = self._lava_behind(target, DIRS[direction])
+        if far and target in self.items and (self.pos, direction) not in self.warned:
+            self.warned.add((self.pos, direction))
+            raise ToolFailed(f"not kicked: lava or water lies {far} square(s) past the item at {target}, and what is kicked into it is lost. "
+                             "Kick from another side, or call this again to do it anyway")
         self.expect_prompt = True
         yield "kick"
         yield direction
         self.expect_prompt = False
         self.locked.discard(add(self.pos, DIRS[direction]))
         return self.message or "kicked"
+
+    def _lava_behind(self, cell, d):
+        """How far past `cell` in direction `d` the lava or water starts, within the reach of a strong kick."""
+        for n in range(1, 9):
+            cell = add(cell, d)
+            if self.terrain.get(cell) == "}":
+                return n
+            if not self.passable(cell):
+                return None
+        return None
 
     def tool_take_items(self, x=None, y=None):
         spot = self.pos if x is None or y is None else (int(x), int(y))
@@ -672,8 +713,7 @@ class MiniHack(Game):
                 run, cell = 0, add(spot, d)
                 while run < 4 and self.terrain.get(cell) == "." and cell not in self.monsters:
                     run, cell = run + 1, add(cell, d)
-                lava = self.terrain.get(cell) == "}"
-                if run and not lava and stand in self.paths() and self.terrain.get(stand) == ".":
+                if run and not self._lava_behind(spot, d) and stand in self.paths() and self.terrain.get(stand) == ".":
                     choices.append((d[0] != 0 and d[1] != 0, -run, len(self.paths()[stand]), stand, name))
             if not choices:
                 raise ToolFailed("no room to kick the pile apart")

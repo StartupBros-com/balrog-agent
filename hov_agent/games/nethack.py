@@ -4,6 +4,7 @@ it has walked so that tools can cross it; the model decides what is worth doing.
 import heapq
 import math
 import re
+from collections import Counter
 
 from ..game import Game, ToolFailed
 
@@ -43,6 +44,13 @@ FOOD = re.compile(r"\b(food ration|apple|orange|banana|carrot|pear|melon|fortune
                   r"lembas wafer|cram ration|k-ration|c-ration|slime mold|kelp frond|lump of royal jelly|egg|tin|meatball|clove of garlic)s?\b"
                   r"(?! whistle| opener)")
 DIGGER = re.compile(r"pick-axe|mattock")
+BURDEN = ("Burdened", "Stressed", "Strained", "Overtaxed", "Overloaded")
+# Corpses that are safe to eat while fresh, as the game's source has it.
+SAFE_CORPSES = ("lichen", "lizard", "newt", "gecko", "iguana", "jackal", "coyote", "fox", "sewer rat", "giant rat", "rothe",
+                "pony", "horse", "warhorse", "wolf", "jaguar", "lynx", "panther", "tiger", "rock mole", "wumpus", "mumak")
+# Shown to the model: what the benchmark's score pays for.
+SCORE = ("What counts is the larger of two values. By deepest dungeon level: 10 = 0.13, 12 = 0.21, 15 = 0.31, 20 = 0.38, "
+         "25 = 0.47, 30 = 0.69. By experience level: 7 = 0.05, 10 = 0.13, 20 = 0.38, 30 = 0.69.")
 WALLS = ("|", "-")
 
 
@@ -96,21 +104,21 @@ class Level:
 class NetHack(Game):
     name = "nethack"
     TOOLS = {
-        "descend": ("levels=1, rest_below=0.6", "explore as needed, walk to the stairs down and go down, up to `levels` times; fights what is adjacent, eats your food when Hungry, and when HP is under rest_below of maximum rests with nothing near before going on"),
+        "descend": ("levels=1, rest_below=0.6", "explore as needed, walk to the stairs down and go down; with levels>1 it returns on each new level; never attacks; eats your food when Hungry, and when HP is under rest_below of maximum rests with nothing near before going on"),
         "explore": ("", "explore the whole of this level (finds other staircases and items) without going down"),
         "take_stairs": ("x, y", "walk to the staircase at x,y on the map and use it (up or down)"),
         "go_up": ("levels=1", "walk to a known staircase up and climb it, `levels` times (the way out of a dead-end branch)"),
-        "dig_down": ("levels=1", "with a pick-axe or mattock in the inventory, dig through the floor, one level per time"),
+        "dig_down": ("levels=1", "with a pick-axe or mattock in the inventory, dig through the floor; with levels>1 it returns on each new level"),
         "walk_to": ("x, y", "walk to a map position"),
         "pickup": ("x, y, name=''", "walk to x,y and pick up what is there (name picks one item out of a pile)"),
-        "attack": ("", "melee the hostile monsters that are adjacent or close, letting them come to you first, until none is near"),
-        "rest": ("turns=50", "stay put and rest until hit points are full or a monster comes"),
+        "attack": ("", "melee the hostile monsters that are adjacent or close, letting them come to you first, until none is near or you lose much HP"),
+        "rest": ("turns=50", "stay put and rest until hit points are full; also works next to a monster; stops if you are hurt"),
         "search": ("turns=20", "search around you for hidden doors and passages"),
         "pray": ("", "pray to your god for help"),
-        "elbereth": ("wait=5", "write Elbereth where you stand (with a suitable item; a blade is slow and gets dull), then stay on it `wait` turns; many monsters will not attack you"),
+        "elbereth": ("wait=5, blade=False", "write Elbereth where you stand, then stay on it `wait` turns; many monsters will not attack you. Next to a monster it will not use a blade (slower, you may be hit meanwhile) unless blade=true"),
         "eat": ("letter='', floor=False", "eat the inventory item with that letter (no letter: any packaged food you carry), or with floor=True what lies where you stand"),
         "use": ("verb, letter='', direction=''", "quaff, read, zap, cast, fire (your quivered ammunition, give a direction), apply, wear, wield, puton, takeoff, remove, drop, throw, quiver, engrave or enhance; with the item letter (for cast: the spell letter, a is your first spell) and a direction (north.. , up, down, self) if asked"),
-        "keys": ("actions: list", "send these raw game actions one by one, for anything the other tools cannot do"),
+        "keys": ("actions: list", "send these raw game actions one by one, to step away from or around a monster, or for anything the other tools cannot do; a whole word is typed out at a text prompt; stops at new danger"),
     }
 
     def __init__(self, instruction):
@@ -133,6 +141,7 @@ class NetHack(Game):
         self.alert = None
         self.last_prayer = None
         self.stall = 0
+        self.stall_told = False
         self.unstick = 0
         self.hp_alarm = 0
         self.fails = 0
@@ -140,6 +149,12 @@ class NetHack(Game):
         self.weapon = None
         self.ward = None  # (square, turn) where Elbereth was last written
         self.diggers_seen = False
+        self.tool = ""
+        self.tool_hp = 1
+        self.faced = Counter()  # hostiles beside us that the model already knew of when the tool began
+        self.kill = None  # (name, square, turn) of our last kill beside us
+        self.watched = dict(self.status)  # as last looked over: a --More-- page updates the status without a look
+        self.tool_squares = []  # where '(' shows on the map
 
     # memory
     def observe(self, text, short, last_action):
@@ -162,6 +177,7 @@ class NetHack(Game):
         if role:
             self.role = role.group(1).strip()
         self.stall = 0 if self.status["turn"] != old_status["turn"] else self.stall + 1
+        self.stall_told = self.stall_told and self.stall == 31
         grid = rows[:ROWS]
         self.menu = grid if any(re.search(r"\((end|\d+ of \d+)\)", r) for r in grid) else []
         self.prompting = bool(re.search(
@@ -184,16 +200,23 @@ class NetHack(Game):
             self.level = Level(depth)
         elif depth != self.level.depth:
             self._change_level(depth, old_pos, pos)
+        killed = re.search(r"You (?:kill|destroy) the (?:poor )?([^!.]+)!", self.message)
+        if killed:
+            at = next((p for p, _, n in self.monsters if n == killed.group(1) and cheb(p, pos) == 1), None)
+            if at:
+                self.kill = (killed.group(1), at, self.status["turn"])
         self._read_things(seen)
         self._read_map(grid)
         self._note_move(last_action, old_pos, old_level)
         self._watch(old_status)
 
     def _read_status(self, title, line):
-        m = re.search(r"Dlvl:(\d+).*?HP:(-?\d+)\((\d+)\) Pw:(\d+)\((\d+)\) AC:(-?\d+)\s+(?:Xp|Exp):?(\d+)(?:/\d+)?(?: T:(\d+))?(.*)", line)
+        m = re.search(r"Dlvl:(\d+).*?HP:(-?\d+)\((\d+)\) Pw:(\d+)\((\d+)\) AC:(-?\d+)\s+(Xp|Exp|HD):?(\d+)(?:/\d+)?(?: T:(\d+))?(.*)", line)
         if m:
-            depth, hp, maxhp, pw, maxpw, ac, xl, turn = (int(v or 0) for v in m.groups()[:8])
-            self.status = dict(depth=depth, hp=hp, maxhp=maxhp, pw=pw, maxpw=maxpw, ac=ac, xl=xl, turn=turn, extra=m.group(9).strip())
+            depth, hp, maxhp, pw, maxpw, ac, xl, turn = (int(v or 0) for v in m.group(1, 2, 3, 4, 5, 6, 8, 9))
+            if m.group(7) == "HD":  # changed into a monster: this is its hit dice, not our level
+                xl = self.status.get("xl", 1)
+            self.status = dict(depth=depth, hp=hp, maxhp=maxhp, pw=pw, maxpw=maxpw, ac=ac, xl=xl, turn=turn, extra=m.group(10).strip())
 
     def _change_level(self, depth, old_pos, pos):
         old = self.level
@@ -231,6 +254,7 @@ class NetHack(Game):
 
     def _read_map(self, grid):
         level, monsters, boulders = self.level, [], set()
+        self.tool_squares = [(x, y) for y in range(ROWS) for x in range(COLS) if grid[y][x] == "("]
         for y in range(ROWS):
             for x in range(COLS):
                 c, p = grid[y][x], (x, y)
@@ -323,6 +347,7 @@ class NetHack(Game):
 
     def _watch(self, old):
         s, level = self.status, self.level
+        old, self.watched = self.watched, dict(s)
         # ask once when a fight turns serious, and once more when it turns desperate
         if s["hp"] >= s["maxhp"] * 0.7:
             self.hp_alarm = 0
@@ -330,7 +355,7 @@ class NetHack(Game):
         if s["hp"] < old["hp"] and level_now > self.hp_alarm:
             self.hp_alarm = level_now
             self.alert = f"hit points fell to {s['hp']}/{s['maxhp']}"
-        for word in (HUNGER[2:] if self._food() else HUNGER[1:]) + CONDITIONS:
+        for word in (HUNGER[2:] if self._food() else HUNGER[1:]) + CONDITIONS + BURDEN:
             if word in s["extra"].split() and word not in old["extra"].split():
                 self.alert = f"you are now {word}"
         for p, _, name in self.monsters:
@@ -343,8 +368,30 @@ class NetHack(Game):
                 if DIGGER.search(name):
                     self.diggers_seen = True
                     self.alert = f"there is a {name} {dist} to the {dirs[0]}: with it you could dig down through floors"
+        self._watch_danger(old)
         if re.search(r"For what do you wish", self.message):
             self.alert = "you have been granted a wish"
+
+    def _adjacent(self):
+        return Counter(n for p, _, n in self._hostiles() if cheb(p, self.pos) == 1)
+
+    def _watch_danger(self, old):
+        """A monster newly beside us, or damage: stop the tool and say what did it."""
+        s = self.status
+        # on Elbereth, monsters come and go without harm: only damage matters there
+        new = Counter() if self.ward and self.ward[0] == self.pos and s["turn"] - self.ward[1] < 200 else self._adjacent() - self.faced
+        if self.tool == "attack":
+            # fighting is what was asked for: only a kind that needs a second thought stops it
+            new = [n for n in new if any(k in n for k in NO_MELEE + DANGER)]
+            hurt = s["hp"] < old["hp"] and self.tool_hp - s["hp"] >= max(4, s["maxhp"] * 0.25)
+        else:
+            lost = old["hp"] - s["hp"]
+            hurt = lost > 0 and (lost >= max(3, s["maxhp"] // 8) or any(cheb(p, self.pos) <= 5 for p, _, _ in self._hostiles()))
+        what = f" Last message: {' '.join(self.message.split())[:200]}" if self.message else ""
+        if hurt:
+            self.alert = f"hit points fell from {old['hp']} to {s['hp']} of {s['maxhp']}.{what}"
+        elif new:
+            self.alert = f"{', '.join(new)} is now next to you.{what}"
 
     def _digger(self):
         return next((k for k, v in self.inventory.items() if DIGGER.search(v)), None)
@@ -381,7 +428,7 @@ class NetHack(Game):
             cost += 25
         for p, ch, name in self.monsters:
             if p == b and "tame" not in name:
-                cost += 40 if any(k in name for k in NO_MELEE + PEACEFUL_KINDS) else 4
+                cost += 40 if any(k in name for k in NO_MELEE + PEACEFUL_KINDS) else 12
             elif cheb(p, b) == 1 and any(k in name for k in ("floating eye", "gas spore")):
                 cost += 8
         return cost
@@ -462,13 +509,6 @@ class NetHack(Game):
                     self.ate = self.status["turn"]
                     yield from self.tool_eat(self._food())
                     continue
-            if fight:
-                if self._fight_adjacent():
-                    yield from self._rearm()
-                    hit = self._fight_adjacent()
-                    if hit:
-                        yield hit
-                        continue
             want = goals()
             if self.pos in want:
                 return self.pos
@@ -477,7 +517,12 @@ class NetHack(Game):
             if not reachable:
                 return None
             goal = min(reachable)[1]
-            yield from self._step_to(self._first_step(prev, self.pos, goal))
+            step = self._first_step(prev, self.pos, goal)
+            if fight:
+                foe = next((n for p, _, n in self._hostiles() if p == step), None)
+                if foe:
+                    raise ToolFailed(f"a {foe} is in the way at {step}: attack it or go another way")
+            yield from self._step_to(step)
         raise ToolFailed("walked a long way without getting there")
 
     def _frontier(self):
@@ -548,8 +593,6 @@ class NetHack(Game):
                 raise ToolFailed("there is nowhere left to explore or search from here; a boulder, trap or peaceful monster may block the way")
             known = set(self._frontier())
             for _ in range(5):
-                if self._fight_adjacent():
-                    break
                 yield "search"
                 searches += 1
                 if done() or set(self._frontier()) - known:
@@ -566,6 +609,7 @@ class NetHack(Game):
     def start(self, tool, args):
         generator = super().start(tool, args)
         self.alert = None
+        self.tool, self.tool_hp, self.faced = tool, self.status["hp"], self._adjacent() if self.level else Counter()
         self.expecting = tool in ("use", "eat", "keys", "pray", "elbereth", "dig_down", "pickup", "descend", "explore", "walk_to", "take_stairs", "go_up")
         return self._run(generator)
 
@@ -592,18 +636,16 @@ class NetHack(Game):
             yield "search"
 
     def tool_descend(self, levels=1, rest_below=0.6):
-        levels = max(1, min(int(levels), 30))
+        # one level at a time whatever is asked, so each new level is looked at
         start = self.status["depth"]
-        for _ in range(levels):
-            depth = self.status["depth"]
-            yield from self._recover(float(rest_below))
-            yield from self._explore(lambda: bool(self._reachable(self._down_stairs())) or self.status["depth"] != depth)
-            if self.status["depth"] == depth:
-                if (yield from self._walk(lambda: self._reachable(self._down_stairs()))) is None:
-                    raise ToolFailed("lost the way to the stairs")
-                yield "down"
-                if self.status["depth"] == depth:
-                    raise ToolFailed("going down did not work: " + self.message)
+        yield from self._recover(float(rest_below))
+        yield from self._explore(lambda: bool(self._reachable(self._down_stairs())) or self.status["depth"] != start)
+        if self.status["depth"] == start:
+            if (yield from self._walk(lambda: self._reachable(self._down_stairs()))) is None:
+                raise ToolFailed("lost the way to the stairs")
+            yield "down"
+            if self.status["depth"] == start:
+                raise ToolFailed("going down did not work: " + self.message)
         return f"went from depth {start} to depth {self.status['depth']}"
 
     def _reachable(self, want):
@@ -704,9 +746,6 @@ class NetHack(Game):
         for i in range(max(1, min(int(turns), 300))):
             if self.status["hp"] >= self.status["maxhp"] and i:
                 return "hit points are full"
-            warded = self.ward and self.ward[0] == self.pos and self.status["turn"] - self.ward[1] < 200
-            if not warded and any(cheb(p, self.pos) <= 1 for p, _, _ in self._hostiles()):
-                raise ToolFailed("a monster is next to you")
             yield "search"
         return f"rested, HP {self.status['hp']}/{self.status['maxhp']}"
 
@@ -735,9 +774,12 @@ class NetHack(Game):
                     return k
         return None
 
-    def tool_elbereth(self, wait=5):
-        stylus = self._stylus(blade=not any(cheb(p, self.pos) == 1 for p, _, _ in self._hostiles()))
+    def tool_elbereth(self, wait=5, blade=False):
+        accepted = str(blade).lower() == "true"
+        stylus = self._stylus(blade=False) or (self._stylus() if accepted or not self._adjacent() else None)
         if not stylus:
+            if self._stylus():
+                raise ToolFailed("only a blade to write with: it is slower and you may be hit meanwhile; call elbereth with blade=true to accept that")
             raise ToolFailed("nothing to write with quickly: a blade takes many turns and leaves you helpless while a monster is next to you")
         yield "engrave"
         if "What do you want to write with" not in self.message:
@@ -808,46 +850,38 @@ class NetHack(Game):
         if self.level.undiggable:
             raise ToolFailed("the floor of this level cannot be dug")
         start = self.status["depth"]
-        for _ in range(max(1, min(int(levels), 30))):
-            depth = self.status["depth"]
-            yield from self._recover(0.6)
-            for _ in range(20):
-                if self._fight_adjacent():
-                    yield from self._rearm()
-                    hit = self._fight_adjacent()
-                    if hit:
-                        yield hit
-                        continue
-                if self.level.at(self.pos) in "<>{_\\" or self.pos in self.level.doors:
-                    spot = {q: 0.0 for q in around(self.pos) if self.level.at(q) in (".", "#") and q not in self.level.doors}
-                    yield from self._walk(lambda: spot)
-                yield "apply"
-                if "What do you want to use" not in self.message:
-                    raise ToolFailed("could not apply the pick-axe: " + self.message)
-                yield pick
-                for _ in range(3):
-                    if "In what direction" in self.message:
-                        break
-                    if re.search(r"welded|cannot|can't", self.message):
-                        raise ToolFailed(self.message)
-                    yield "wait"
-                if "In what direction" not in self.message:
-                    continue
-                yield "down"
-                if "too hard" in self.message:
-                    self.level.undiggable = True
-                    raise ToolFailed("the floor here is too hard to dig; use the stairs")
-                if self.status["depth"] != depth:
+        yield from self._recover(0.6)
+        for _ in range(20):
+            if self.level.at(self.pos) in "<>{_\\" or self.pos in self.level.doors:
+                spot = {q: 0.0 for q in around(self.pos) if self.level.at(q) in (".", "#") and q not in self.level.doors}
+                yield from self._walk(lambda: spot)
+            yield "apply"
+            if "What do you want to use" not in self.message:
+                raise ToolFailed("could not apply the pick-axe: " + self.message)
+            yield pick
+            for _ in range(3):
+                if "In what direction" in self.message:
                     break
-            if self.status["depth"] == depth:
-                raise ToolFailed("digging got nowhere: " + self.message)
+                if re.search(r"welded|cannot|can't", self.message):
+                    raise ToolFailed(self.message)
+                yield "wait"
+            if "In what direction" not in self.message:
+                continue
+            yield "down"
+            if "too hard" in self.message:
+                self.level.undiggable = True
+                raise ToolFailed("the floor here is too hard to dig; use the stairs")
+            if self.status["depth"] != start:
+                break
+        if self.status["depth"] == start:
+            raise ToolFailed("digging got nowhere: " + self.message)
         yield from self._rearm()
         return f"dug from depth {start} to depth {self.status['depth']}"
 
     def tool_keys(self, actions=None):
         if not isinstance(actions, list):
             raise ToolFailed("actions must be a list")
-        for a in actions[:40]:
+        for a in self._expand(actions)[:40]:
             a = {"enter": "more", "return": "more", "comma": "pickup", "period": "wait", "escape": "esc"}.get(str(a), str(a))
             if a in ("-", "minus"):
                 yield "esc"
@@ -860,6 +894,25 @@ class NetHack(Game):
                 raise ToolFailed(f"not an action: {a!r}")
             yield {">": "down", "<": "up", ".": "wait", " ": "space", ",": "pickup"}.get(a, a)
         return self.message or "done"
+
+    def _expand(self, actions):
+        """Accept what the model writes for a count ("10.") or for typed text ("Elbereth\\n")."""
+        out = []
+        typing = re.search(r"What do you want to (write|engrave|burn|scrawl|add)|For what do you wish|^Call ", self.message)
+        for a in map(str, actions):
+            count = re.fullmatch(r"(\d+) ?(\.|s|search|wait)", a)
+            word = a.rstrip("\r\n")
+            if count:
+                out += [{".": "wait", "s": "search"}.get(count[2], count[2])] * min(int(count[1]), 40)
+            elif a.lower() in ("esc", "escape", "enter", "return", "more", "space", "wait"):  # keys, also where text is typed
+                out.append(a.lower())
+            elif len(word) > 1 and (typing or word != a or word.lower() == "elbereth"):
+                out += [*word, "more"]
+            elif a in ("\n", "\r"):
+                out.append("more")
+            else:
+                out.append(a)
+        return out
 
     # control
     def reflex(self):
@@ -893,7 +946,8 @@ class NetHack(Game):
 
     def interrupt(self):
         alert, self.alert = self.alert, None
-        if self.stall == 31:
+        if self.stall == 31 and not self.stall_told:
+            self.stall_told = True  # said once, or it would stop every new plan too
             return "no game time is passing: " + self.message
         return alert
 
@@ -934,6 +988,7 @@ class NetHack(Game):
             out.append("This level looks like the Gnomish Mines (open cave walls, no corridors).")
         if self._digger() and not level.undiggable:
             out.append("You carry a digging tool: dig_down is the fastest way down.")
+        out += self._worth_knowing()
         if level.undiggable:
             out.append("The floor of this level cannot be dug.")
         out.append(f"You are at x={x}, y={y}.")
@@ -961,6 +1016,21 @@ class NetHack(Game):
         out.append("Inventory:\n" + "\n".join(f"{k}: {v}" for k, v in self.inventory.items()))
         return "\n\n".join(out[:3]) + "\n" + "\n".join(out[3:])
 
+    def _worth_knowing(self):
+        s, out = self.status, []
+        out.append(f"You are at depth {s['depth']} and experience level {s['xl']}. {SCORE}")
+        if not self._digger():
+            for name, dist, dirs in self.things:
+                if DIGGER.search(name) and dirs:
+                    at = [p for p in self.tool_squares if compass(p[0] - self.pos[0], p[1] - self.pos[1]) == dirs[0]]
+                    where = f" at ({at[0][0]},{at[0][1]})" if at else ""
+                    out.append(f"In sight: a {name}, {dist} to the {dirs[0]}{where}. It is a digging tool: with it a level takes a few turns instead of a search for stairs.")
+                    break
+        if self.kill and self.kill[0] in SAFE_CORPSES and s["turn"] - self.kill[2] <= 30 and "Satiated" not in s["extra"]:
+            name, (x, y), turn = self.kill
+            out.append(f"You killed a {name} at ({x},{y}) {s['turn'] - turn} turns ago. If it left a corpse, it is safe to eat while fresh: walk_to there, then eat(floor=true).")
+        return out
+
     def advice(self):
         return (
             "How to score: only the deepest dungeon level reached (or your experience level, whichever is worth more) counts, and it is kept even if you die later. "
@@ -976,7 +1046,9 @@ class NetHack(Game):
             "The Mines are a side branch (a second staircase down on depth 2-4) that ends around depth 10-13; if you find a dead end there, climb back and take the other stairs.\n"
             "Fight several enemies from a doorway or corridor, not in the open. A room crowded with monsters (throne room, zoo, barracks) is one to back out of. "
             "Kill at range when you can (fire, throw, zap) what is dangerous to touch.\n"
-            "The tools walk, open doors, fight what gets in the way, and stop to ask you when something needs a decision. Coordinates are x to the right, y downward."
+            "The tools walk and open doors but never attack on their own. They stop and ask you when a monster comes next to you, when you are hurt, "
+            "on a new level or a new status word, so that you choose: attack(), step away with keys, write Elbereth, take stairs, dig, eat or pray. "
+            "A weak monster is usually best killed with attack() before going on; from a fast or strong one, leave early, while HP is still high. Coordinates are x to the right, y downward."
         )
 
     def autopilot(self):
@@ -1001,6 +1073,8 @@ class NetHack(Game):
             return [{"tool": "rest", "args": {"turns": 60}}]
         if any(any(k in n for k in NO_MELEE) for n in adjacent):
             return [{"tool": "search", "args": {"turns": 5}}]
+        if adjacent:
+            return [{"tool": "attack"}]
         failed = self.fails_recently()
         if self._digger() and not self.level.undiggable and s["depth"] >= 2 and not failed:
             return [{"tool": "dig_down", "args": {"levels": 5}}]
